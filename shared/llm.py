@@ -1,15 +1,17 @@
 """
-llm.py — one shared place to build the LLM client for every module.
+llm.py: one shared place to build the LLM client for every module.
 
 Adapted from ../agent-sandbox/4.tool-calling/_llm.py, which already proved the
 idea: we use the OpenAI SDK for EVERY provider, because all of them speak the
-OpenAI API "shape". Switching provider is a change of three things — base_url,
+OpenAI API "shape". Switching provider is a change of three things: base_url,
 api_key, model name. Nothing in any lesson changes.
 
 WHICH PROVIDER GETS USED
-    1. LLM_PROVIDER=gemini|vertex|radar|arc|github   -> forces that one
+    1. LLM_PROVIDER=arc|github|gemini|vertex|radar   -> forces that one
     2. else the first one whose credentials are present, in this order:
-       gemini (free, no VPN) -> vertex (spends GCP credits) -> radar -> arc -> github
+       arc -> github -> gemini -> vertex
+       (radar is never picked automatically, only with LLM_PROVIDER=radar)
+    3. LLM_MODEL=<name> overrides the provider's default model.
 
 Every exercise does:
     from shared.llm import build_client, ask, MODEL, PROVIDER
@@ -38,17 +40,16 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 # Matches a full <think>...</think> reasoning block from "thinking" models.
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
-# Gemini via the AI Studio key. On the free tier gemini-2.0-flash* return 429
-# ("quota limit: 0") and the bigger thinking models can spend a small
-# max_tokens budget on hidden reasoning and return EMPTY text.
-# gemini-2.5-flash-lite has free quota and returns text directly.
+# Gemini via the AI Studio key. Model names retire often: in Nov 2026 the API
+# answered gemini-2.5-flash-lite with "404 no longer available to new users,
+# use models/gemini-3.5-flash-lite". Run a_setup/catalogue.py to see today's names.
 _GEMINI = {
     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "key_env": "AGENTIC_AI_LEARNING_GEMINI_KEY",
-    "model": "gemini-2.5-flash-lite",
+    "model": "gemini-3.5-flash-lite",
 }
 
-# Gemini via Vertex AI — the route that spends Google Cloud credits. Same
+# Gemini via Vertex AI: the route that spends Google Cloud credits. Same
 # OpenAI shape, but api_key is a short-lived OAuth token, not a static key.
 _VERTEX = {
     "base_url": "",   # built in _resolve(), needs project + location
@@ -65,15 +66,15 @@ _RADAR = {
     "model": "qwen3-30b",
 }
 
-# KCL ARC-AI — first choice. Needs the VPN.
+# KCL ARC-AI: first choice. Needs the VPN.
 _ARC = {
     "base_url": "https://ai.create.kcl.ac.uk/api/v1",
     "key_env": "KCL_AI_MODEL_API_KEY",
     "model": "arc:lite",
 }
 
-# GitHub Models — the fallback. Free, but ~10 requests/minute, and an agent
-# loop spends a request per turn, so a five-turn debug is half your minute.
+# GitHub Models: retired in 2026 (it answers 410 or plain text). Kept so the
+# provider table stays complete. It was free, at about 10 requests per minute.
 _GITHUB = {
     "base_url": "https://models.github.ai/inference",
     "key_env": "AGENTIC_AI_LEARNING_GH_TOKEN",
@@ -129,9 +130,8 @@ def _resolve() -> tuple[str, dict]:
         return "vertex", _prepare_vertex()
     if forced in _PROVIDERS:
         return forced, _PROVIDERS[forced]
-    # Auto-pick in Aditya's priority order: KCL ARC first, then GitHub
-    # Models, then the Gemini routes. RADAR is not auto-picked any more;
-    # LLM_PROVIDER=radar still reaches it.
+    # Auto-pick order: KCL ARC first, then GitHub Models, then the Gemini
+    # routes. RADAR is not auto-picked. LLM_PROVIDER=radar still reaches it.
     for name in ("arc", "github", "gemini", "vertex"):
         cfg = _prepare_vertex() if name == "vertex" else _PROVIDERS[name]
         if _usable(name, cfg):
@@ -162,7 +162,7 @@ def _client_kwargs(http_client=None) -> dict:
     if not _CFG["base_url"]:
         raise SystemExit(
             f"No base_url for provider '{PROVIDER}'.\n"
-            "RADAR needs RADAR_OPEN_MODEL_BASE_URL; Vertex needs VERTEX_PROJECT."
+            "RADAR needs RADAR_OPEN_MODEL_BASE_URL. Vertex needs VERTEX_PROJECT."
         )
     kwargs = {"base_url": _CFG["base_url"], "api_key": key}
     if http_client is not None:      # so a caller can watch the raw HTTP
@@ -176,7 +176,7 @@ def build_client(http_client=None) -> OpenAI:
 
 
 def build_async_client(http_client=None) -> AsyncOpenAI:
-    """Async client — the real-world agent shape, wanted once loops appear."""
+    """Async client. The MCP SDK is async, so modules c and d use this one."""
     return AsyncOpenAI(**_client_kwargs(http_client))
 
 
@@ -190,11 +190,15 @@ def ask(client: OpenAI, messages: list, show_thinking: bool = False, **kw) -> st
     for attempt in range(4):
         try:
             resp = client.chat.completions.create(model=MODEL, messages=messages, **kw)
+            if not hasattr(resp, "choices"):
+                # Seen with GitHub Models during its retirement: a plain-text body
+                # instead of a completion object.
+                return f"<<unexpected reply from the provider: {str(resp)[:200]}>>"
             content = resp.choices[0].message.content
             # Thinking models can spend the whole max_tokens budget on hidden
             # reasoning and return no text. Never hand back None.
             if content is None:
-                return "<<no text — model spent the token budget on reasoning; raise max_tokens>>"
+                return "<<no text: the model spent the token budget on reasoning. Raise max_tokens>>"
             if show_thinking:
                 return content.strip()
             return _THINK_RE.sub("", content).strip()
@@ -202,14 +206,15 @@ def ask(client: OpenAI, messages: list, show_thinking: bool = False, **kw) -> st
                 APITimeoutError, APIConnectionError) as e:
             # Transient: free-tier rate limit (429), server busy, network blip.
             if attempt == 3:
-                return f"<<temporary provider error ({type(e).__name__}); wait and re-run>>"
+                return f"<<temporary provider error ({type(e).__name__}). Wait and re-run>>"
             time.sleep(5 * (attempt + 1))
-        except BadRequestError:
-            # Providers filter obvious "ignore your instructions" attacks (400).
-            return "<<blocked by the provider's content filter>>"
+        except BadRequestError as e:
+            # 400 means "your request was wrong". Often a content filter, but also
+            # a misspelt model name or a broken tool schema. Show the real reason.
+            return f"<<400 bad request: {' '.join(str(e).split())[:200]}>>"
     return "<<unreachable>>"
 
 
 def describe() -> str:
-    """One line naming the active provider and model — printed by every script."""
+    """One line naming the active provider and model. Every script prints it."""
     return f"provider={PROVIDER}  model={MODEL}  base_url={_CFG['base_url']}"
