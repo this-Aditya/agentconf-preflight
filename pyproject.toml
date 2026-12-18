@@ -1,24 +1,39 @@
 [project]
 name = "agentconf"
 version = "0.1.0"
+description = "Agentic AI development from first principles: the agent loop, MCP, identity, multi-agent, gateways, evals and security."
 requires-python = ">=3.12"
+# One `uv sync` installs everything every module needs.
 dependencies = [
-    "openai>=1.60",
-    "python-dotenv>=1.0",
-    "httpx>=0.27",
+    "openai>=3.0",             # the client for every model provider (they all speak this shape)
+    "python-dotenv>=1.0",      # reads keys from .env
+    "httpx>=0.27",             # plain HTTP calls in a_setup
+    "mcp[cli]>=2.2,<3",        # the MCP SDK. Version 2 is required: version 1 code no longer runs
+    "httpx2>=2.7",             # the HTTP library MCP 2.x uses
+    "pyjwt>=2.8",              # signed tokens (h_agent_identity, j_agent_gateway)
+    "cryptography>=42.0",      # the keys that sign them
+    "opentelemetry-sdk>=1.27", # traces (k_observability_evals)
+    "opentelemetry-exporter-otlp>=1.27",
 ]
 
 [project.optional-dependencies]
-# Added as the plan reaches the days that need them, not before.
-mcp = ["mcp[cli]>=1.9", "openai-agents>=0.0.14"]
-observability = [
-    "opentelemetry-sdk>=1.27",
-    "opentelemetry-exporter-otlp>=1.27",
-]
-graph = ["langgraph>=0.2", "langchain-openai>=0.2"]
+# Only for skimming the OpenAI Agents SDK after you have written your own loop.
+agents = ["openai-agents>=0.22"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
 
 [tool.uv]
 package = false
+
+[tool.pytest.ini_options]
+# Lets `from shared.llm import ...` and `from b_agent_loop.tools import ...` work in tests.
+pythonpath = ["."]
+# Test files live next to the code they test, one folder per module.
+python_files = ["test_*.py"]
+# The gateway workshop's own tests replace the MCP SDK with a stub, so they run on their own:
+#   uv run python j_agent_gateway/tests/test_all.py
+norecursedirs = [".venv", "j_agent_gateway/tests", "context", "out"]
 
 [tool.ruff]
 line-length = 100

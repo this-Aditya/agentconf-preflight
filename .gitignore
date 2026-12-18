@@ -28,3 +28,11 @@ evals/results/
 .idea/
 .vscode/
 .DS_Store
+
+# ---- files the demos and the gateway write while running ----
+out/
+*.db
+*.db-shm
+*.db-wal
+# a symlink to the root venv; ".venv/" above only matches folders, not links
+.venv
